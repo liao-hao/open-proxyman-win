@@ -145,7 +145,16 @@ export class CaptureStore {
     this.diskCaptureEnabled = options.enabled !== false
     if (!this.diskCaptureEnabled) return
     try {
-      if (!this.diskBodies) this.diskBodies = new DiskBodyStore(options.directory, options.maxDiskBytes)
+      if (!this.diskBodies) {
+        this.diskBodies = new DiskBodyStore(options.directory, options.maxDiskBytes, {
+          onError: (id, direction) => {
+            this.recordStorageState(id, direction)
+            const t = this.transactions.get(id)
+            if (direction === 'response' && t?.response) t.response.incomplete = true
+            this.queueRow(id)
+          }
+        })
+      }
       else if (options.maxDiskBytes) this.diskBodies.setLimit(options.maxDiskBytes)
     } catch (error) {
       this.diskCaptureEnabled = false
@@ -191,6 +200,7 @@ export class CaptureStore {
     if (!t?.response) return
     if (this.usesDisk(id)) this.diskBodies?.replace(id, 'response', body)
     this.spilledPreviews.delete(`${id}:response`)
+    this.resetBodyCarry(id, 'response')
     const preview = this.usesDisk(id) ? body.subarray(0, this.previewBytes) : body.subarray(0, MAX_BODY_BYTES)
     const previous = t.response.body?.length ?? 0
     t.response.body = preview.length ? preview.toString('base64') : undefined
@@ -308,12 +318,14 @@ export class CaptureStore {
         const bytes = Buffer.from(patch.request.body, 'base64')
         this.diskBodies?.replace(id, 'request', bytes)
         this.spilledPreviews.delete(`${id}:request`)
+        this.resetBodyCarry(id, 'request')
         patch = { ...patch, request: { ...patch.request, body: bytes.subarray(0, this.previewBytes).toString('base64') } }
       }
       if (patch.response?.body !== undefined && (!this.storageState(id, 'response') || patch.response.body !== t.response?.body)) {
         const bytes = Buffer.from(patch.response.body, 'base64')
         this.diskBodies?.replace(id, 'response', bytes)
         this.spilledPreviews.delete(`${id}:response`)
+        this.resetBodyCarry(id, 'response')
         patch = { ...patch, response: { ...patch.response, body: bytes.subarray(0, this.previewBytes).toString('base64') } }
       }
     }
@@ -346,6 +358,10 @@ export class CaptureStore {
     if (state === 'complete' || state === 'failure') {
       t.completedAt = Date.now()
       t.duration = t.completedAt - t.startedAt
+      if (this.usesDisk(id)) {
+        this.diskBodies?.finish(id, 'request')
+        this.diskBodies?.finish(id, 'response')
+      }
     }
     this.queueRow(id)
   }
@@ -419,6 +435,7 @@ export class CaptureStore {
       this.spilledPreviews.delete(`${id}:request`)
       b64 = bytes.length ? bytes.subarray(0, this.previewBytes).toString('base64') : undefined
     }
+    this.resetBodyCarry(id, 'request')
     const bytes = b64 ? Buffer.from(b64, 'base64') : Buffer.alloc(0)
     const truncated = !this.usesDisk(id) && (bytes.length > MAX_BODY_BYTES || bytes.length < bodySize)
     if (!this.usesDisk(id) && bytes.length > MAX_BODY_BYTES) b64 = bytes.subarray(0, MAX_BODY_BYTES).toString('base64')
@@ -445,6 +462,37 @@ export class CaptureStore {
     this.queueBodyGrowth(id)
   }
 
+  private resetBodyCarry(id: string, direction: 'request' | 'response'): void {
+    const carry = this.bodyCarry.get(id)
+    if (carry) carry[direction] = { prefix: '', tail: Buffer.alloc(0), size: 0 }
+  }
+
+  private getOrInitBodyCarry(
+    id: string,
+    direction: 'request' | 'response',
+    existingBody: string | undefined,
+    cap: number
+  ): BodyBase64Carry {
+    let carry = this.bodyCarry.get(id)
+    if (!carry) {
+      carry = { request: { prefix: '', tail: Buffer.alloc(0), size: 0 }, response: { prefix: '', tail: Buffer.alloc(0), size: 0 } }
+      this.bodyCarry.set(id, carry)
+    }
+    const entry = carry[direction]
+    if (entry.size === 0 && existingBody) {
+      // Seed once if a body was already present on the transaction prior to streaming.
+      const existing = Buffer.from(existingBody, 'base64')
+      const clamped = existing.length > cap ? existing.subarray(0, cap) : existing
+      entry.size = clamped.length
+      if (entry.size < cap) {
+        const aligned = clamped.length - (clamped.length % 3)
+        if (aligned > 0) entry.prefix = clamped.subarray(0, aligned).toString('base64')
+        entry.tail = Buffer.from(clamped.subarray(aligned))
+      }
+    }
+    return entry
+  }
+
   /**
    * Append one body chunk to the base64 accumulation. `_totalLen` (the
    * declared content-length) is kept for call-signature compatibility but is
@@ -459,13 +507,33 @@ export class CaptureStore {
       const state = this.diskBodies?.append(id, direction, chunk)
       this.recordStorageState(id, direction)
       const message = direction === 'request' ? t.request : t.response!
-      if (this.spilledPreviews.has(`${id}:${direction}`)) { message.bodySize = state?.bytes ?? message.bodySize + chunk.length; this.queueBodyGrowth(id); return }
-      const existing = message.body ? Buffer.from(message.body, 'base64') : Buffer.alloc(0)
-      const accepted = chunk.subarray(0, Math.max(0, this.previewBytes - existing.length))
-      const body = accepted.length ? Buffer.concat([existing, accepted]) : existing
-      const previous = message.body?.length ?? 0
-      message.body = body.length ? body.toString('base64') : undefined
       message.bodySize = state?.bytes ?? message.bodySize + chunk.length
+      if (this.spilledPreviews.has(`${id}:${direction}`)) {
+        this.queueBodyGrowth(id)
+        return
+      }
+      const entry = this.getOrInitBodyCarry(id, direction, message.body, this.previewBytes)
+      // Short-circuit immediately once the preview buffer is already full.
+      if (entry.size >= this.previewBytes || chunk.length === 0) {
+        this.queueBodyGrowth(id)
+        return
+      }
+      const room = this.previewBytes - entry.size
+      const acceptedChunk = chunk.length > room ? chunk.subarray(0, room) : chunk
+      const pending = entry.tail.length > 0 ? Buffer.concat([entry.tail, acceptedChunk]) : acceptedChunk
+      entry.size += acceptedChunk.length
+      const alignedBytes = pending.length - (pending.length % 3)
+      if (alignedBytes > 0) entry.prefix += pending.subarray(0, alignedBytes).toString('base64')
+      entry.tail = Buffer.from(pending.subarray(alignedBytes))
+      const encoded = entry.tail.length > 0 ? entry.prefix + entry.tail.toString('base64') : entry.prefix
+      const previous = message.body?.length ?? 0
+      message.body = encoded.length ? encoded : undefined
+      // Once the preview cap is reached, release the carry buffer/prefix so only
+      // message.body retains the preview string.
+      if (entry.size >= this.previewBytes) {
+        entry.prefix = ''
+        entry.tail = Buffer.alloc(0)
+      }
       this.storedB64 += (message.body?.length ?? 0) - previous
       this.queueBodyGrowth(id)
       this.enforceCaptureBudget()
@@ -572,6 +640,7 @@ export class CaptureStore {
   }
 
   finishRawBody(id: string, direction: 'request' | 'response'): void {
+    if (this.usesDisk(id)) this.diskBodies?.finish(id, direction)
     const t = this.transactions.get(id)
     const acc = this.rawBodies.get(id)
     if (!t || !acc) return
@@ -771,6 +840,7 @@ export class CaptureStore {
           this.storedB64 -= message.body?.length ?? 0
           message.body = undefined
           this.spilledPreviews.add(`${id}:${direction}`)
+          this.resetBodyCarry(id, direction)
           const raw = this.rawBodies.get(id)?.[direction]
           if (raw) { this.rawBudget -= raw.size; raw.chunks = []; raw.size = 0 }
         }
