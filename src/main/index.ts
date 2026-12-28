@@ -24,6 +24,7 @@ import { automationSettings, parseAutomationOptions } from './automation-options
 import { launchConfiguredElectron, launchConfiguredTerminal, terminalConfiguration } from './automation-setup'
 import { McpServer } from './mcp-server'
 import { createMcpDispatcher } from './mcp-tools'
+import { exportFolderSafe, MapLocalPathAllowlist } from './ipc-security'
 
 const automationOptions = parseAutomationOptions(process.argv)
 if (automationOptions.userData) app.setPath('userData', automationOptions.userData)
@@ -50,6 +51,10 @@ let caThumbprint = ''
 let resetP2State: (() => void) | undefined
 let quitConfirmed = false
 let confirmingQuit = false
+const mapLocalAllowlist = new MapLocalPathAllowlist({
+  managedDir: () => path.join(dataDir(), 'map-local'),
+  getRules: () => currentRules
+})
 
 async function requestQuit(): Promise<void> {
   if (confirmingQuit) return
@@ -175,7 +180,7 @@ function createWindow(): void {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
       spellcheck: false
     }
   })
@@ -380,6 +385,7 @@ function registerIpc(): void {
     await fs.promises.mkdir(folder, { recursive: true })
     const file = path.join(folder, `response-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`)
     await fs.promises.writeFile(file, Buffer.from(base64 ?? '', 'base64'), { flag: 'wx' })
+    mapLocalAllowlist.authorizeFile(file)
     return file
   })
   ipcMain.handle('app:resources', () => ({ memoryMB: Math.round(app.getAppMetrics().reduce((total, metric) => total + metric.memory.workingSetSize, 0) / 1024) }))
@@ -430,6 +436,7 @@ function registerIpc(): void {
     await fs.promises.rm(path.join(storageDir, 'autosave.json'), { force: true })
     await fs.promises.rm(path.join(storageDir, 'workspace-auth.json'), { force: true })
     resetP2State?.()
+    mapLocalAllowlist.clearDynamic()
     currentRules = null; currentSettings = null
     return { ok: true }
   })
@@ -650,11 +657,15 @@ function registerIpc(): void {
   // File dialogs
   ipcMain.handle('dialog:save', async (_e, opts: { title?: string; defaultPath?: string; filters?: Electron.FileFilter[] }) => {
     const result = await dialog.showSaveDialog(mainWindow!, opts)
-    return result.canceled ? null : result.filePath
+    if (result.canceled || !result.filePath) return null
+    mapLocalAllowlist.authorizeFile(result.filePath)
+    return result.filePath
   })
   ipcMain.handle('dialog:open', async (_e, opts: { title?: string; filters?: Electron.FileFilter[] }) => {
     const result = await dialog.showOpenDialog(mainWindow!, { properties: ['openFile'], ...opts })
-    return result.canceled ? null : result.filePaths[0]
+    if (result.canceled || !result.filePaths[0]) return null
+    mapLocalAllowlist.authorizeDialogPath(result.filePaths[0])
+    return result.filePaths[0]
   })
 
   ipcMain.handle('session:save', async (_e, filePath: string, payload: unknown) => {
@@ -675,9 +686,13 @@ function registerIpc(): void {
     return true
   })
 
-  ipcMain.handle('maplocal:readFile', (_e, p: string) => fs.readFileSync(p, 'utf8'))
+  ipcMain.handle('maplocal:readFile', (_e, p: string) => {
+    const safePath = mapLocalAllowlist.assertAuthorized(p)
+    return fs.readFileSync(safePath, 'utf8')
+  })
   ipcMain.handle('maplocal:writeFile', (_e, p: string, content: string) => {
-    fs.writeFileSync(p, content, 'utf8')
+    const safePath = mapLocalAllowlist.assertAuthorized(p)
+    fs.writeFileSync(safePath, content, 'utf8')
     return true
   })
 
@@ -813,10 +828,7 @@ function registerIpc(): void {
     })
     if (result.canceled || result.filePaths.length === 0) return { ok: false }
     try {
-      const dir = path.join(result.filePaths[0], payload.defaultName ?? 'export.folder')
-      fs.mkdirSync(dir, { recursive: true })
-      for (const f of payload.files) fs.writeFileSync(path.join(dir, f.name), f.text, 'utf8')
-      return { ok: true, dir, count: payload.files.length }
+      return exportFolderSafe(result.filePaths[0], payload)
     } catch (err) {
       return { ok: false, message: (err as Error).message }
     }
